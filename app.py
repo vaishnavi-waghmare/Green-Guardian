@@ -1,123 +1,72 @@
 from flask import Flask, render_template, request, url_for
 import numpy as np
 import pandas as pd
-import tensorflow as tf
 from PIL import Image
 import json
 import os
-
-from tensorflow.keras.applications import EfficientNetB0
-from tensorflow.keras.applications.efficientnet import preprocess_input
-from tensorflow.keras import layers, Model
+from tensorflow.keras.models import load_model
 
 app = Flask(__name__)
 
-# Base directory (absolute path)
+# ---------------------------------------------------------
+# PATHS
+# ---------------------------------------------------------
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-# Ensure upload folder exists
 UPLOAD_FOLDER = os.path.join(BASE_DIR, 'static', 'uploads')
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 
-CLASS_INDICES_PATH = os.path.join(BASE_DIR, 'class_indices.json')
-WEIGHTS_PATH = os.path.join(BASE_DIR, 'efficientnet.weights.h5')
-CSV_PATH = os.path.join(BASE_DIR, 'data-info.csv')
+MODEL_PATH = os.path.join(BASE_DIR, "FINAL_MODEL.keras")
+CLASS_INDICES_PATH = os.path.join(BASE_DIR, "class_indices.json")
+CSV_PATH = os.path.join(BASE_DIR, "data-info.csv")
 
 # ---------------------------------------------------------
-#              LOAD LABELS + REBUILD MODEL
+# LOAD MODEL
 # ---------------------------------------------------------
-model = None
-class_labels = {}
-model_height, model_width = 224, 224
+print("Loading trained model...")
+model = load_model(MODEL_PATH, compile=False)
+print("MODEL LOADED SUCCESSFULLY")
 
-try:
-    print("Loading EfficientNet model...")
+# load class labels
+with open(CLASS_INDICES_PATH, "r") as f:
+    class_indices = json.load(f)
 
-    if not os.path.exists(CLASS_INDICES_PATH):
-        raise FileNotFoundError(f"class_indices.json not found at {CLASS_INDICES_PATH}")
-
-    with open(CLASS_INDICES_PATH, 'r') as f:
-        class_indices = json.load(f)
-
-    class_labels = {str(v): k for k, v in class_indices.items()}
-    NUM_CLASSES = len(class_indices)
-    if NUM_CLASSES == 0:
-        raise ValueError("class_indices.json is empty or invalid")
-
-    IMG_SIZE = 224
-
-    inputs = tf.keras.Input(shape=(IMG_SIZE, IMG_SIZE, 3))
-    base_model = EfficientNetB0(
-        include_top=False,
-        weights=None,
-        input_tensor=inputs
-    )
-
-    x = layers.GlobalAveragePooling2D()(base_model.output)
-    x = layers.Dropout(0.3)(x)
-    outputs = layers.Dense(NUM_CLASSES, activation="softmax")(x)
-
-    model = Model(inputs, outputs)
-
-    if not os.path.exists(WEIGHTS_PATH):
-        raise FileNotFoundError(f"efficientnet.weights.h5 not found at {WEIGHTS_PATH}")
-
-    print(f"Loading weights from: {WEIGHTS_PATH}")
-    model.load_weights(WEIGHTS_PATH)
-
-    model_height, model_width = IMG_SIZE, IMG_SIZE
-    print("✅ EfficientNet model loaded successfully!")
-    print("   Input size:", model_height, "x", model_width)
-    print("   Num classes:", NUM_CLASSES)
-
-except Exception as e:
-    print("\n❌ Error loading EfficientNet model:")
-    print("   ", repr(e))
-    model = None
-    class_labels = {}
-    model_height, model_width = 224, 224
+class_labels = {v: k for k, v in class_indices.items()}
+print("Classes loaded:", len(class_labels))
 
 # ---------------------------------------------------------
-#              LOAD SUPPLEMENT CSV
+# LOAD CSV (supplement info)
 # ---------------------------------------------------------
 try:
-    if not os.path.exists(CSV_PATH):
-        raise FileNotFoundError(f"data-info.csv not found at {CSV_PATH}")
-
     supplement_data = pd.read_csv(CSV_PATH)
-    print("📄 Supplement data loaded successfully!")
-except Exception as e:
-    print("\n❌ Error loading supplement data:")
-    print("   ", repr(e))
+    print("Supplement CSV loaded")
+except:
     supplement_data = pd.DataFrame()
+    print("No CSV found")
 
 # ---------------------------------------------------------
-#              PREDICTION FUNCTION
+# PREDICTION FUNCTION
 # ---------------------------------------------------------
 def predict_image_class(model, image_path):
-    if model is None or not class_labels:
-        return "Model not loaded"
 
-    try:
-        img = Image.open(image_path).convert('RGB').resize((model_width, model_height))
-        img_array = np.array(img).astype('float32')
+    img = Image.open(image_path).convert('RGB').resize((224, 224))
+    img_array = np.array(img).astype('float32') / 255.0
+    img_array = np.expand_dims(img_array, axis=0)
 
-        img_array = preprocess_input(img_array)
-        img_array = np.expand_dims(img_array, axis=0)
+    preds = model.predict(img_array)
 
-        preds = model.predict(img_array)
-        pred_idx = int(np.argmax(preds[0]))
+    pred_idx = int(np.argmax(preds[0]))
+    pred_class = class_labels.get(pred_idx, "Unknown")
 
-        pred_class = class_labels.get(str(pred_idx), "Unknown class")
-        print("PREDICTION:", pred_class)
-        return pred_class
-    except Exception as e:
-        print("\n❌ Error during prediction:")
-        print("   ", repr(e))
-        return "Prediction error"
+    print("\n=== DEBUG ===")
+    print("Predicted:", pred_class)
+    print("Confidence:", np.max(preds[0]))
+    print("=============\n")
+
+    return pred_class
 
 # ---------------------------------------------------------
-#              FLASK ROUTE
+# ROUTE
 # ---------------------------------------------------------
 @app.route('/', methods=['GET', 'POST'])
 def index():
@@ -130,6 +79,7 @@ def index():
 
     if request.method == 'POST':
         file = request.files.get('image')
+
         if file and file.filename != '':
             image_filename = file.filename
             image_full_path = os.path.join(UPLOAD_FOLDER, image_filename)
@@ -137,7 +87,7 @@ def index():
 
             prediction = predict_image_class(model, image_full_path)
 
-            if not supplement_data.empty and prediction not in ["Model not loaded", "Prediction error", "Unknown class"]:
+            if not supplement_data.empty and prediction != "Unknown":
                 info = supplement_data[supplement_data['disease_name'] == prediction]
                 if not info.empty:
                     supplement_name = info.iloc[0].get('supplement_name', supplement_name)
@@ -157,5 +107,6 @@ def index():
         care_tips=care_tips
     )
 
+# ---------------------------------------------------------
 if __name__ == '__main__':
     app.run(debug=True)
